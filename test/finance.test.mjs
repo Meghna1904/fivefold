@@ -28,7 +28,7 @@ test('salary stays expected until confirmed, with IST calendar day clamping',()=
   assert.equal(summary(s).safe,0);
   s=salary(s);
   assert.equal(summary(s).income,6000000);
-  assert.throws(()=>salary(s),/latest confirmed salary/);
+  assert.throws(()=>salary(s),/already recorded/);
   assert.equal(monthAdd('2028-01-31',1),'2028-02-29');
   assert.equal(payday('2027-02-21',31),'2027-02-28');
 });

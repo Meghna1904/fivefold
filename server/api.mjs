@@ -10,7 +10,7 @@ export async function ledger(request,owner,db){
   if(!owner) return json({error:'Sign in to open your personal workspace.'},401);
   if(request.method!=='GET'&&request.method!=='POST') return json({error:'Unsupported method.'},405);
   const row=await db.read(owner);
-  const state=row?JSON.parse(row.payload):blank();
+  const state=row?(typeof row.payload==='string'?JSON.parse(row.payload):row.payload):blank();
   const revision=row?.revision??0;
   if(request.method==='GET') return json({state,revision});
   if(request.headers.get('origin')!==new URL(request.url).origin) return json({error:'Invalid request origin.'},403);

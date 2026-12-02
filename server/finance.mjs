@@ -1,3 +1,5 @@
+import { outstanding, splitExpense } from './shared.mjs';
+
 export const defaults = [
   { id:'live', name:'Live', pct:50, rollover:'confirm', categories:['Rent','Groceries','Food','Transport','Utilities','Health','Household'] },
   { id:'grow', name:'Grow', pct:20, rollover:'carry', categories:['Savings','Investments'] },
@@ -35,6 +37,11 @@ export function payday(date, day) {
   const thisMonth = monthAdd(date,0,day);
   return thisMonth >= date ? thisMonth : monthAdd(date,1,day);
 }
+export function suggestedPayday(received,day){
+  const upcoming=payday(received,day);
+  return days(received,upcoming)<=5 ? monthAdd(upcoming,1,day) : upcoming;
+}
+export const defaultPaymentAccount=state=>state.accounts.find(a=>a.id===state.profile?.paymentAccount)??state.accounts.find(a=>a.type==='Bank')??state.accounts[0];
 export function paise(input) {
   const s = String(input).trim();
   if (!/^\d{1,10}(\.\d{1,2})?$/.test(s)) throw new Error('Enter an amount with up to two decimal places.');
@@ -70,14 +77,18 @@ export function balances(state,date=today()) {
     if(t.type==='transfer'){
       result[t.account]-=t.amount;
       result[t.to]+=t.amount;
+    } else if(t.type==='shared'||t.type==='settlement'){
+      if(t.account) result[t.account]+=t.cashDelta;
     } else result[t.account]+=t.type==='expense' ? -t.amount : t.amount;
   }
   return result;
 }
+export const isCashAccount=account=>account.type==='Bank'||account.type==='Cash';
+export const cashTotal=(state,values)=>sum(state.accounts.filter(isCashAccount),account=>values[account.id]);
 export function envelopeTotals(state,cycle,date=today()){
   const entries=cycleEntries(state,cycle,date);
   return (cycle?.envelopes??state.envelopes).map(e=>{
-    const used=sum(entries.filter(t=>t.envelope===e.id),t=>t.type==='expense'?t.amount:t.type==='refund'?-t.amount:0);
+    const used=sum(entries.filter(t=>t.envelope===e.id),expenseAmount);
     const moved=sum(state.moves.filter(m=>m.cycle===cycle?.id),m=>m.to===e.id?m.amount:m.from===e.id?-m.amount:0);
     const planned=cycle?.allocations[e.id]??0;
     const carried=cycle?.carry[e.id]??0;
@@ -92,6 +103,7 @@ export function occurrences(state, until=dayAdd(today(),31)){
   const out=[];
   const payments=new Map(state.entries.filter(t=>t.billKey).map(t=>[t.billKey,t]));
   for(const bill of state.bills){
+    if(bill.archived) continue;
     for(let i=0;i<12000;i++){
       const date=occurrenceDate(bill,i);
       if(date>until||(bill.end&&date>bill.end)) break;
@@ -103,12 +115,24 @@ export function occurrences(state, until=dayAdd(today(),31)){
   }
   return out.sort((a,b)=>a.date.localeCompare(b.date));
 }
+export function billOverview(state,envelope,date=today(),paidFrom){
+  const until=dayAdd(monthAdd(date,1),-1);
+  const rows=occurrences(state,until).filter(bill=>bill.envelope===envelope);
+  return {
+    upcoming:rows.filter(bill=>!bill.payment&&bill.date>=date),
+    overdue:rows.filter(bill=>!bill.payment&&bill.date<date),
+    paid:rows.filter(bill=>bill.payment&&(!paidFrom||bill.payment.date>=paidFrom)).reverse()
+  };
+}
 export const flexibleGroups=['transport','toiletries','misc','groceries'];
-const expenseAmount=t=>t.type==='expense'?t.amount:t.type==='refund'?-t.amount:0;
+export const expenseAmount=t=>t.type==='expense'?t.amount:t.type==='refund'?-t.amount:t.type==='shared'?t.personalAmount:0;
 export function cycleWindow(state,date=today()){
   const cycle=cycleFor(state,date);
-  const next=payday(cycle?.start===date?dayAdd(date,1):date,state.profile?.day??1);
-  return {cycle,next,remainingDays:Math.max(1,days(date,next))};
+  const day=state.profile?.day??1;
+  const next=cycle?(cycle.nextPayday??suggestedPayday(cycle.start,day)):payday(date,day);
+  const end=dayAdd(next,-1);
+  const billThrough=end>=date?end:date;
+  return {cycle,next,end,billThrough,remainingDays:Math.max(0,days(date,next))};
 }
 export function liveGroup(category){
   if(/grocer/i.test(category)) return 'groceries';
@@ -118,11 +142,11 @@ export function liveGroup(category){
   return 'misc';
 }
 export function liveBudget(state,date=today()){
-  const {cycle,next,remainingDays}=cycleWindow(state,date);
+  const {cycle,next,end,billThrough,remainingDays}=cycleWindow(state,date);
   const live=envelopeTotals(state,cycle,date).find(e=>e.id==='live');
   const plan=state.buckets?.live;
   const entries=cycleEntries(state,cycle,date);
-  const bills=occurrences(state,next).filter(b=>b.envelope==='live'&&(!b.payment||b.payment.date>date));
+  const bills=occurrences(state,billThrough).filter(b=>b.envelope==='live'&&(!b.payment||b.payment.date>date));
   const fixedPaid=sum(entries.filter(t=>t.envelope==='live'&&t.billKey),expenseAmount);
   const fixedReserved=sum(bills,b=>b.amount);
   const spending={food:0,groceries:0,transport:0,toiletries:0,misc:0};
@@ -138,10 +162,11 @@ export function liveBudget(state,date=today()){
   const flexibleReserved=sum(groups,g=>g.reserved);
   const available=live.remaining-fixedReserved-flexibleReserved;
   const foodSpent=spending.food+(plan?.mode==='separate'?0:spending.groceries);
-  const foodRemaining=cycle&&plan?Math.max(0,available):null;
-  const daily=foodRemaining===null?null:Math.floor(foodRemaining/remainingDays);
+  const foodRemaining=cycle?Math.max(0,available):null;
+  const daily=foodRemaining===null?null:remainingDays?Math.floor(foodRemaining/remainingDays):0;
   return {
-    cycle,next,remainingDays,plan,groups,bills,fixedPaid,fixedReserved,flexibleReserved,
+    cycle,next,end,remainingDays,plan,groups,bills,fixedPaid,fixedReserved,flexibleReserved,
+    provisional:groups.some(group=>!Object.hasOwn(plan?.limits??{},group.group)),
     activeAllocation:live.planned+live.carried+live.moved,
     flexibleBudget:live.remaining-fixedReserved,
     foodSpent,foodRemaining,daily,weekly:daily===null?null:Math.min(foodRemaining,daily*7),
@@ -151,23 +176,39 @@ export function liveBudget(state,date=today()){
 export function bucketSavings(state,key,date=today()){
   const {cycle}=cycleWindow(state,date);
   const linked=state.accounts.find(a=>a.id===state.buckets?.[key]?.account);
-  const value=linked?balances(state,date)[linked.id]:0;
+  const accountValues=balances(state,date);
+  const savingRecords=(state.savings??[]).filter(t=>t.date<=date);
+  const records=savingRecords.filter(t=>t.bucket===key);
+  const fromRecords=sum(records,t=>t.amount);
+  const assignedToLinked=linked?sum(savingRecords.filter(t=>t.account===linked.id),t=>t.amount):0;
+  const value=fromRecords+(linked?Math.max(0,accountValues[linked.id]-assignedToLinked):0);
   const entries=linked?cycleEntries(state,cycle,date):[];
-  const contributions=sum(entries.filter(t=>t.type==='transfer'&&t.to===linked?.id),t=>t.amount);
-  const withdrawals=linked?state.entries.filter(t=>t.date<=date&&t.account===linked.id&&(t.type==='transfer'||t.type==='expense')):[];
-  return {linked,value,contributions,withdrawals};
+  const explicit=sum(records.filter(t=>cycle&&t.date>=cycle.start&&t.amount>0),t=>t.amount);
+  const reassigned=sum(savingRecords.filter(t=>cycle&&t.date>=cycle.start&&t.account===linked?.id&&t.method==='setAside'),t=>t.amount);
+  const legacyDeposits=sum(entries.filter(t=>t.type==='transfer'&&t.to===linked?.id&&!t.savingsId),t=>t.amount);
+  const contributions=explicit+Math.max(0,legacyDeposits-reassigned);
+  const withdrawals=linked?state.entries.filter(t=>t.date<=date&&t.account===linked.id&&!t.savingsId&&(t.type==='transfer'||t.type==='expense')):[];
+  const locations=state.accounts.map(a=>({account:a,amount:sum(records.filter(t=>t.account===a.id),t=>t.amount)})).filter(a=>a.amount>0);
+  const underfunded=locations.some(({account:a})=>sum(savingRecords.filter(t=>t.account===a.id),t=>t.amount)>accountValues[a.id]);
+  return {linked,value,contributions,withdrawals,records,locations,underfunded};
 }
 export function summary(state,date=today()){
-  const {cycle,next,remainingDays}=cycleWindow(state,date);
+  const {cycle,next,end,billThrough,remainingDays}=cycleWindow(state,date);
   const entries=cycleEntries(state,cycle,date);
   const totals=envelopeTotals(state,cycle,date);
   const value=balances(state,date);
-  const liquid=sum(state.accounts.filter(a=>a.type==='Bank'||a.type==='Cash'),a=>value[a.id]);
-  const saved=sum(state.accounts.filter(a=>a.type==='Savings'),a=>value[a.id]);
+  const cashAccounts=state.accounts.filter(isCashAccount);
+  const liquid=cashTotal(state,value);
+  const records=(state.savings??[]).filter(t=>t.date<=date);
+  const earmarkedCash=sum(cashAccounts,a=>Math.min(Math.max(0,value[a.id]),sum(records.filter(t=>t.account===a.id),t=>t.amount)));
+  const bankSavings=sum(state.accounts.filter(a=>a.type==='Savings'),a=>value[a.id]);
+  const saved=bankSavings+earmarkedCash;
   const debt=sum(state.accounts.filter(a=>a.type==='Credit card'),a=>Math.max(0,-value[a.id]));
   const live=liveBudget(state,date);
   const billTotal=live.fixedReserved;
-  const essentials=Math.max(billTotal+live.flexibleReserved+(live.foodRemaining??0),Math.ceil((state.profile?.essential??0)*remainingDays/30));
+  const periodDays=cycle?days(cycle.start,next):days(monthAdd(next,-1,state.profile?.day??1),next);
+  const essentialEstimate=Math.ceil((state.profile?.essential??0)*remainingDays/Math.max(1,periodDays));
+  const essentials=Math.max(billTotal+live.flexibleReserved+(live.foodRemaining??0),essentialEstimate);
   const growthAccount=state.accounts.find(a=>a.id===state.buckets?.grow?.account&&a.type==='Investment');
   const netInvested=growthAccount?sum(entries.filter(t=>t.type==='transfer'),t=>{
     const otherAccount=t.to===growthAccount.id?t.account:t.account===growthAccount.id?t.to:null;
@@ -175,16 +216,21 @@ export function summary(state,date=today()){
     if(!['Bank','Cash','Savings'].includes(otherType)) return 0;
     return t.to===growthAccount.id?t.amount:-t.amount;
   }):0;
-  const funded=Math.max(0,saved-(cycle?.savedAtStart??saved)+netInvested);
+  const cycleEarmarked=sum(records.filter(t=>cycle&&t.date>=cycle.start&&cashAccounts.some(a=>a.id===t.account)),t=>t.amount);
+  const funded=Math.max(0,bankSavings-(cycle?.savedAtStart??bankSavings)+netInvested+cycleEarmarked);
   const protectedBudget=Math.max(0,sum(totals.filter(e=>e.id==='grow'||e.id==='protect'),e=>e.planned+e.moved-e.used)-funded);
-  const otherBills=occurrences(state,next).filter(b=>b.envelope!=='live'&&(!b.payment||b.payment.date>date));
+  const otherBills=occurrences(state,billThrough).filter(b=>b.envelope!=='live'&&(!b.payment||b.payment.date>date));
   const otherBillTotal=sum(otherBills,b=>b.amount);
-  const available=liquid-debt-essentials-protectedBudget-otherBillTotal;
-  const discretionary=sum(totals.filter(e=>e.id==='learn'||e.id==='enjoy'),e=>Math.max(0,e.remaining-sum(otherBills.filter(b=>b.envelope===e.id),b=>b.amount)));
-  return {cycle,totals,next,remainingDays,liquid,saved,debt,billTotal,essentials,protectedBudget,otherBillTotal,available,live,
-    safe:Math.max(0,Math.min(available,discretionary)),
+  const payables=sum(outstanding(state,date).filter(row=>row.direction==='owe'),row=>row.remaining);
+  const bucketLeft=key=>Math.max(0,totals.find(e=>e.id===key).remaining-sum(otherBills.filter(b=>b.envelope===key),b=>b.amount));
+  const learn=bucketLeft('learn'), enjoy=bucketLeft('enjoy');
+  const available=liquid-debt-essentials-protectedBudget-earmarkedCash-otherBillTotal-payables;
+  const safe=remainingDays?Math.max(0,Math.min(available-learn,enjoy)):0;
+  return {cycle,totals,next,end,billThrough,remainingDays,liquid,saved,debt,billTotal,essentials,protectedBudget,earmarkedCash,otherBillTotal,available,live,learn,enjoy,payables,safe,
+    dailySafe:remainingDays?Math.floor(safe/remainingDays):0,
+    estimated:!cycle||live.provisional||remainingDays===0,
     income:sum(entries.filter(t=>t.type==='income'||t.type==='salary'),t=>t.amount),
-    expenses:sum(entries,t=>t.type==='expense'?t.amount:t.type==='refund'?-t.amount:0)
+    expenses:sum(entries,expenseAmount)
   };
 }
 const requireThat = (valid,message) => { if(!valid) throw new Error(message); };
@@ -216,14 +262,15 @@ function profile(values){
 }
 function posting(s,c){
   requireThat(['expense','income','refund','transfer','adjustment'].includes(c.kind),'Choose a transaction type.');
-  const source=account(s,c.account);
-  const t={id:id(),type:c.kind,account:source.id,amount:money(c.amount),date:recordDate(c.date),description:clean(c.description),category:'',envelope:null,notes:String(c.notes??'').trim().slice(0,500),need:c.need==='Want'?'Want':'Need'};
+  const source=account(s,c.account??defaultPaymentAccount(s)?.id);
+  const t={id:id(),type:c.kind,account:source.id,amount:money(c.amount),date:recordDate(c.date??today()),description:clean(c.description||c.category||'Expense'),category:'',envelope:null,notes:String(c.notes??'').trim().slice(0,500),need:c.need==='Want'?'Want':'Need'};
   if(c.kind==='transfer'){t.to=account(s,c.to).id;requireThat(t.to!==t.account,'Choose a different destination account.');}
   if(c.kind==='adjustment'&&c.direction==='decrease') t.amount=-t.amount;
   if(c.kind==='expense'||c.kind==='refund'){
     t.category=clean(c.category,40);
-    requireThat(categoryOptions(s).some(option=>option.category===t.category),'Choose a category.');
-    t.envelope=envelope(s,c.envelope).id;
+    const mapping=categoryOptions(s).find(option=>option.category===t.category);
+    requireThat(mapping,'Choose a category.');
+    t.envelope=envelope(s,c.envelope??mapping.id).id;
   }
   if(c.kind==='income'){requireThat(incomeTypes.includes(c.category),'Choose an income source.');t.category=c.category;}
   return t;
@@ -241,7 +288,11 @@ export function apply(state,c){
   }
   requireThat(s.profile,'Set up your workspace first.');
   switch(c.type){
-    case 'profile': s.profile=profile(c); break;
+    case 'profile': {
+      const paymentAccount=c.paymentAccount===undefined?s.profile.paymentAccount:c.paymentAccount?account(s,c.paymentAccount).id:null;
+      s.profile={...profile(c),paymentAccount};
+      break;
+    }
     case 'theme': requireThat(['light','dark'].includes(c.theme),'Choose a theme.'); s.theme=c.theme; break;
     case 'account': {
       requireThat(accountTypes.includes(c.kind),'Choose an account type.');
@@ -257,33 +308,38 @@ export function apply(state,c){
       const t=posting(s,c);
       if(c.id){
         const old=s.entries.find(e=>e.id===c.id);
-        requireThat(old&&old.type!=='salary'&&!old.billKey,'This entry is linked to a salary or bill.');
+        requireThat(old&&!['salary','shared','settlement'].includes(old.type)&&!old.billKey&&!old.savingsId,'Open the linked bill, savings or People page to manage this entry.');
         s.entries=s.entries.map(e=>e.id===c.id?{...t,id:e.id}:e);
       } else s.entries.push(t);
       break;
     }
     case 'deleteEntry': {
       const old=s.entries.find(e=>e.id===c.id);
-      requireThat(old&&old.type!=='salary','Salary records are linked to their cycles.');
+      requireThat(old&&!['salary','shared','settlement'].includes(old.type)&&!old.savingsId,'This entry belongs to a budget period, savings bucket or shared expense.');
       s.entries=s.entries.filter(e=>e.id!==c.id);
       break;
     }
     case 'salary': {
       const amount=money(c.amount);
       const start=recordDate(c.date);
+      const nextPayday=recordDate(c.nextPayday??suggestedPayday(start,s.profile.day),true);
+      requireThat(days(start,nextPayday)>=2,'Next payday must be at least two days after the salary date.');
       const a=account(s,c.account);
       requireThat(a.type==='Bank'||a.type==='Cash','Choose a bank or cash account for salary.');
       const last=orderedCycles(s).at(-1);
-      requireThat(!last||start>last.start,'Choose a date after the latest confirmed salary.');
+      requireThat(!last||days(last.start,start)>=7,'A salary was already recorded near this date. Check your previous budget period.');
       const carry={};
       if(last){
         for(const e of envelopeTotals(s,last,dayAdd(start,-1))){
           if(e.rollover==='carry') carry[e.id]=(carry[e.id]??0)+Math.max(0,e.remaining);
-          if(e.rollover==='confirm'&&c.rollToGrow) carry.grow=(carry.grow??0)+Math.max(0,e.remaining);
+          if(e.rollover==='confirm'&&c.rollToGrow){
+            const reserved=sum(occurrences(s,dayAdd(start,-1)).filter(b=>b.envelope===e.id&&!b.payment),b=>b.amount);
+            carry.grow=(carry.grow??0)+Math.max(0,e.remaining-reserved);
+          }
         }
       }
       const startBalances=balances(s,dayAdd(start,-1));
-      const cycle={id:id(),start,amount,envelopes:structuredClone(s.envelopes),allocations:allocate(amount,s.envelopes),carry,savedAtStart:sum(s.accounts.filter(a=>a.type==='Savings'),a=>startBalances[a.id])};
+      const cycle={id:id(),start,nextPayday,amount,envelopes:structuredClone(s.envelopes),allocations:allocate(amount,s.envelopes),carry,savedAtStart:sum(s.accounts.filter(a=>a.type==='Savings'),a=>startBalances[a.id])};
       s.entries.push({id:id(),type:'salary',account:a.id,amount,date:start,description:'Salary credit',category:'Salary',envelope:null});
       s.cycles.push(cycle);
       break;
@@ -320,14 +376,20 @@ export function apply(state,c){
     }
     case 'billAmount': {
       const bill=s.bills.find(b=>b.id===c.id);
-      requireThat(bill,'This bill is unavailable.');
+      requireThat(bill&&!bill.archived,'This bill is unavailable.');
       bill.amount=money(c.amount);
       break;
     }
     case 'pauseBill': {
       const bill=s.bills.find(b=>b.id===c.id);
-      requireThat(bill,'This bill is unavailable.');
+      requireThat(bill&&!bill.archived,'This bill is unavailable.');
       bill.paused=!bill.paused;
+      break;
+    }
+    case 'archiveBill': {
+      const bill=s.bills.find(b=>b.id===c.id);
+      requireThat(bill,'This bill is unavailable.');
+      bill.archived=true;
       break;
     }
     case 'payBill': {
@@ -366,7 +428,20 @@ export function apply(state,c){
     case 'livePlan': {
       requireThat(['shared','separate'].includes(c.mode),'Choose how to budget for groceries.');
       s.buckets??={};
-      s.buckets.live={mode:c.mode,limits:Object.fromEntries(flexibleGroups.map(group=>[group,money(c.limits?.[group]??0,true)]))};
+      s.buckets.live={mode:c.mode,limits:Object.fromEntries(flexibleGroups.filter(group=>c.limits?.[group]!=null).map(group=>[group,money(c.limits[group],true)]))};
+      break;
+    }
+    case 'livePlanPatch': {
+      s.buckets??={};
+      const plan=(s.buckets.live??={mode:'shared',limits:{}});
+      if(c.mode!==undefined){
+        requireThat(['shared','separate'].includes(c.mode),'Choose how to budget for groceries.');
+        plan.mode=c.mode;
+      }else{
+        requireThat(flexibleGroups.includes(c.group),'Choose a type of essential spending.');
+        if(c.amount===null) delete plan.limits[c.group];
+        else plan.limits[c.group]=money(c.amount,true);
+      }
       break;
     }
     case 'savingsSetup': {
@@ -377,6 +452,75 @@ export function apply(state,c){
       requireThat(!linked||linked.id!==s.buckets?.[other]?.account,'This account is already assigned to another envelope.');
       s.buckets??={};
       s.buckets[c.bucket]={...s.buckets[c.bucket],account:linked?.id??null,target:c.bucket==='protect'?money(c.target??0,true):0};
+      break;
+    }
+    case 'saving': {
+      requireThat(['grow','protect'].includes(c.bucket),'Choose a savings bucket.');
+      requireThat(['setAside','transfer','release','withdraw'].includes(c.method),'Choose how to record the savings.');
+      const amount=money(c.amount);
+      const source=account(s,c.account);
+      const destination=['transfer','withdraw'].includes(c.method)?account(s,c.to):null;
+      requireThat(source.id!==destination?.id,'Choose two different accounts.');
+      const eligible=a=>['Bank','Cash','Savings','Investment'].includes(a.type);
+      requireThat(eligible(source)&&(!destination||eligible(destination)),'Choose accounts that can hold savings.');
+      const releasing=['release','withdraw'].includes(c.method);
+      const savedAccount=c.method==='transfer'?destination:source;
+      const records=(s.savings??=[]);
+      const assigned=sum(records.filter(r=>r.account===source.id),r=>r.amount);
+      const own=sum(records.filter(r=>r.account===source.id&&r.bucket===c.bucket),r=>r.amount);
+      const balance=balances(s)[source.id];
+      const legacy=c.method==='withdraw'&&source.id===s.buckets?.[c.bucket]?.account ? Math.max(0,balance-assigned) : 0;
+      requireThat(releasing?amount<=own+legacy&&(!destination||amount<=balance):amount<=balance-assigned,
+        releasing?'There is not enough saved in this bucket and account.':'This account has too little money available to set aside.');
+      const savingId=id(), date=today();
+      const recorded=releasing?-Math.min(own,amount):amount;
+      if(recorded||releasing&&destination) records.push({id:savingId,bucket:c.bucket,account:savedAccount.id,amount:recorded,date,method:c.method,...(c.method==='withdraw'?{cashMoved:amount}:{})});
+      if(destination) s.entries.push({id:id(),type:'transfer',account:source.id,to:destination.id,amount,date,
+        description:releasing?'Savings withdrawal':'Savings contribution',category:'',envelope:null,savingsId:savingId});
+      break;
+    }
+    case 'contact': {
+      const name=clean(c.name,60);
+      const contacts=(s.contacts??=[]);
+      requireThat(!contacts.some(contact=>contact.name.toLowerCase()===name.toLowerCase()),'A contact with that name already exists.');
+      contacts.push({id:id(),name});
+      break;
+    }
+    case 'sharedExpense': {
+      const amount=money(c.amount);
+      const date=recordDate(c.date??today());
+      const description=clean(c.description||c.category);
+      const category=clean(c.category,40);
+      const mapping=categoryOptions(s).find(option=>option.category===category);
+      requireThat(mapping,'Choose a category.');
+      const validPerson=person=>person==='self'||s.contacts?.some(contact=>contact.id===person);
+      requireThat(validPerson(c.payer),'Choose who paid.');
+      requireThat(Array.isArray(c.participants)&&c.participants.length<=30&&c.participants.includes('self')&&c.participants.some(p=>p!=='self')&&c.participants.every(validPerson),'Include yourself and at least one saved contact.');
+      requireThat(['equal','custom'].includes(c.split),'Choose a split method.');
+      const participants=['self',...c.participants.filter(person=>person!=='self')];
+      requireThat(participants.length===c.participants.length,'Choose distinct participants.');
+      const shares=splitExpense(amount,participants,c.split==='equal'?null:c.shares??{});
+      const personalAmount=shares.self;
+      const debts=c.payer==='self'
+        ?participants.filter(person=>person!=='self'&&shares[person]>0).map(person=>({person,direction:'owed',amount:shares[person]}))
+        :personalAmount?[{person:c.payer,direction:'owe',amount:personalAmount}]:[];
+      const sharedId=id();
+      const paymentAccount=c.payer==='self'?account(s,c.account??defaultPaymentAccount(s)?.id).id:null;
+      (s.sharedExpenses??=[]).push({id:sharedId,description,date,amount,payer:c.payer,shares,debts});
+      s.entries.push({id:id(),type:'shared',account:paymentAccount,amount:personalAmount,personalAmount,cashDelta:paymentAccount?-amount:0,
+        date,description,category,envelope:mapping.id,sharedId});
+      break;
+    }
+    case 'settlement': {
+      const amount=money(c.amount);
+      const date=recordDate(c.date??today());
+      const debt=outstanding(s).find(row=>row.expense===c.expense&&row.person===c.person);
+      requireThat(debt&&amount<=debt.remaining,'The repayment exceeds what is still owed.');
+      requireThat(date>=debt.date,'Choose a date on or after the shared expense.');
+      const paymentAccount=account(s,c.account??defaultPaymentAccount(s)?.id).id;
+      (s.settlements??=[]).push({id:id(),expense:debt.expense,person:debt.person,direction:debt.direction,amount,date});
+      s.entries.push({id:id(),type:'settlement',account:paymentAccount,amount,cashDelta:debt.direction==='owed'?amount:-amount,
+        date,description:debt.direction==='owed'?'Repayment received':'Repayment sent',category:'',envelope:null});
       break;
     }
     case 'bucketItem': {

@@ -1,7 +1,7 @@
 import { createLocalApi } from '../server/local-api.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { defaults, today } from '../server/finance.mjs';
+import { dayAdd, defaults, occurrences, today } from '../server/finance.mjs';
 
 test('local sign-in and personal ledger work together', {timeout:15000}, async t=>{
   const {api,close}=createLocalApi(':memory:');
@@ -41,4 +41,48 @@ test('local sign-in and personal ledger work together', {timeout:15000}, async t
   const updated=await (await call('/api/ledger')).json();
   assert.equal(updated.state.buckets.live.limits.groceries,90000);
   assert.equal(updated.state.entries[1].amount,125000);
+  const changes=[
+    {type:'livePlanPatch',group:'transport',amount:100000},
+    {type:'saving',bucket:'grow',method:'setAside',amount:10000,account},
+    {type:'contact',name:'Sample contact'}
+  ];
+  let current=updated;
+  for(const action of changes){
+    const response=await call('/api/ledger',{revision:current.revision,action});
+    assert.equal(response.status,200);
+    current=await response.json();
+  }
+  assert.equal(current.state.buckets.live.limits.groceries,90000);
+  assert.equal(current.state.buckets.live.limits.transport,100000);
+  const person=current.state.contacts[0].id;
+  const split=await call('/api/ledger',{revision:current.revision,action:{
+    type:'sharedExpense',amount:3000,payer:'self',participants:['self',person],split:'equal',category:'Food'
+  }});
+  assert.equal(split.status,200);
+  current=await split.json();
+  const repayment=await call('/api/ledger',{revision:current.revision,action:{
+    type:'settlement',expense:current.state.sharedExpenses[0].id,person,amount:1000
+  }});
+  assert.equal(repayment.status,200);
+  const stored=await (await call('/api/ledger')).json();
+  assert.equal(stored.state.settlements[0].amount,1000);
+  assert.equal(stored.state.savings[0].amount,10000);
+  const scheduled=await call('/api/ledger',{revision:stored.revision,action:{
+    type:'bill',name:'Test bill',amount:5000,start:today(),unit:'month',interval:1,category:'Utilities',envelope:'live',account
+  }});
+  assert.equal(scheduled.status,200);
+  current=await scheduled.json();
+  const bill=current.state.bills[0];
+  const paid=await call('/api/ledger',{revision:current.revision,action:{
+    type:'payBill',key:bill.id+'/'+today(),amount:5000,date:today()
+  }});
+  assert.equal(paid.status,200);
+  current=await paid.json();
+  assert.ok(occurrences(current.state,dayAdd(today(),65)).some(row=>row.id===bill.id&&!row.payment));
+  const removed=await call('/api/ledger',{revision:current.revision,action:{type:'archiveBill',id:bill.id}});
+  assert.equal(removed.status,200);
+  const after=await (await call('/api/ledger')).json();
+  assert.equal(after.state.bills[0].archived,true);
+  assert.equal(occurrences(after.state,dayAdd(today(),65)).some(row=>row.id===bill.id),false);
+  assert.ok(after.state.entries.some(entry=>entry.billKey===bill.id+'/'+today()));
 });

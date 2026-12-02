@@ -1,5 +1,6 @@
 import { json, ledger } from './api.mjs';
 import { assets } from './site-assets.mjs';
+import { createNeonStorage } from './neon-storage.mjs';
 
 function database(env){
   return {
@@ -18,7 +19,11 @@ export default {
     const owner=request.headers.get('oai-authenticated-user-id');
     if(url.pathname==='/api/session') return json({authenticated:Boolean(owner),provider:'sites'});
     if(url.pathname==='/api/ledger'){
-      try{return await ledger(request,owner,database(env));}
+      try{
+        const storage=env.DATABASE_URL?createNeonStorage(env.DATABASE_URL):database(env);
+        const ledgerOwner=owner&&env.DATABASE_URL?'sites:'+owner:owner;
+        return await ledger(request,ledgerOwner,storage);
+      }
       catch(error){console.error(error);return json({error:'The workspace is temporarily unavailable.'},500);}
     }
     if(url.pathname.startsWith('/api/')) return json({error:'Endpoint unavailable.'},404);

@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { apply, balances, blank, bucketSavings, dayAdd, defaults, liveBudget, occurrences, summary, today } from '../server/finance.mjs';
+import { apply, balances, billOverview, blank, bucketSavings, dayAdd, defaults, liveBudget, occurrences, summary, today } from '../server/finance.mjs';
 
 function setup(withSalary=true){
   const date=today();
-  const start=dayAdd(date,-3);
+  const start=dayAdd(date,-15);
   const day=Number(dayAdd(date,10).slice(8));
   let s=apply(blank(),{type:'onboard',name:'Tester',day,salary:200000,essential:0,opening:0,savings:0,envelopes:defaults});
   if(withSalary) s=apply(s,{type:'salary',amount:200000,account:s.accounts[0].id,date:start});
@@ -20,8 +20,9 @@ function bill(s,amount,extra={}){
   return apply(s,{type:'bill',name:'Utility bill',amount,start:today(),unit:'once',interval:1,category:'Utilities',envelope:'live',account:s.accounts[0].id,...extra});
 }
 
-test('food allowance waits for explicit configuration and a funded cycle',()=>{
-  assert.equal(liveBudget(setup()).daily,null);
+test('food allowance is provisional before optional reservations and waits only for a funded period',()=>{
+  assert.equal(liveBudget(setup()).daily,10000);
+  assert.equal(liveBudget(setup()).provisional,true);
   assert.equal(liveBudget(foodPlan(setup(false))).daily,null);
   const planned=liveBudget(foodPlan(setup()));
   assert.equal(planned.daily,9000);
@@ -105,7 +106,7 @@ test('unpaid learning bills and the configured food plan reduce safe-to-spend',(
   const budget=summary(s);
   assert.equal(budget.essentials,100000);
   assert.equal(budget.otherBillTotal,8000);
-  assert.equal(budget.safe,32000);
+  assert.equal(budget.safe,20000);
 });
 test('a recurring bill reserves only due occurrences and weekly food stays within the balance',()=>{
   let s=foodPlan(setup());
@@ -116,6 +117,18 @@ test('a recurring bill reserves only due occurrences and weekly food stays withi
   const nearPayday=liveBudget(s,dayAdd(date,8));
   assert.equal(nearPayday.remainingDays,2);
   assert.equal(nearPayday.weekly,nearPayday.foodRemaining);
+});
+test('the bill list shows one month, with overdue dates separate and future dates intact',()=>{
+  const state=blank();
+  state.bills=[
+    {id:'rent',envelope:'live',start:'2026-11-01',unit:'month',interval:1},
+    {id:'internet',envelope:'live',start:'2027-01-31',unit:'month',interval:1}
+  ];
+  const december=billOverview(state,'live','2026-12-01');
+  assert.deepEqual(december.upcoming.map(bill=>bill.date),['2026-12-01']);
+  assert.deepEqual(december.overdue.map(bill=>bill.date),['2026-11-01']);
+  assert.ok(occurrences(state,'2027-02-01').some(bill=>bill.key==='rent/2027-02-01'));
+  assert.deepEqual(billOverview(state,'live','2027-01-31').upcoming.map(bill=>bill.key),['internet/2027-01-31','rent/2027-02-01']);
 });
 test('separate linked savings accounts account for contributions, withdrawals and earmarked goals',()=>{
   let s=setup();
